@@ -1,0 +1,17 @@
+streamlit
+gTTS
+rapidfuzz
+transformers
+datasets
+torch
+joblib
+pandas
+numpy
+psycopg2-binary
+geopy
+SpeechRecognition
+googletrans==4.0.0rc1
+spacy
+Unidecode
+streamlit-mic-recorder
+streamlit-js-eval
