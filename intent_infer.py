@@ -1,96 +1,162 @@
-# intent_infer.py  — zero-shot multilingual intents (no local model folder)
-from functools import lru_cache
-from typing import Dict, List, Tuple
-import re
+# intent_infer.py
+# Multilingual intent parsing using a zero-shot NLI transformer (no regex).
+# Works with Hindi/Urdu/English (and many more) out of the box.
 
+from functools import lru_cache
+from typing import Dict, List, Tuple, Optional
+from transformers import pipeline
+from rapidfuzz import process, fuzz
+
+# --- Domain dictionaries (canonical labels you already use) ---
 SPECIALTIES = [
     "cardiology","neurology","orthopedics","gynecology","ent","ophthalmology",
     "dermatology","urology","nephrology","gastroenterology","oncology","pediatrics",
     "psychiatry","pulmonology","critical care","trauma","maternity"
 ]
+
 INSURANCES = [
     "star health","niva bupa","hdfc ergo","icici lombard","aditya birla","care health",
     "manipal cigna","sbi general","new india assurance","daman","oman insurance",
     "axa","metlife","aetna","nas","neuron","takaful emarat"
 ]
-BASE_LABELS = ["find_nearby","near_me"]
-CANDIDATE_LABELS = BASE_LABELS + [f"specialty={s}" for s in SPECIALTIES] + [f"insurance={i}" for i in INSURANCES]
 
-NEAR_ME_REGEX = re.compile(
-    r"(near\s*(me|here)|nearby|closest|around(\s*me)?|close\s*to\s*me|"
-    r"के\s*(पास|करीब)|न(ज़|ज)दीक|आसपास|"
-    r"کے\s*(قریب|پاس)|نزدیک|قریب)", re.I
-)
+FIND_TYPES = [
+    "hospital", "doctor", "clinic", "emergency", "pharmacy"
+]
 
-MODEL_ID = "joeddav/xlm-roberta-large-xnli"   # ✅ public multilingual NLI (zero-shot)
+BASE_LABELS = ["near me", "find nearby", "closest", "nearby", "around me", "nearest"]
 
-def _safe_pipeline():
-    try:
-        from transformers import pipeline
-        return pipeline("zero-shot-classification", model=MODEL_ID)
-    except Exception:
-        return None
+# You can change to any multilingual NLI model you prefer:
+# - "joeddav/xlm-roberta-large-xnli" (good, big)
+# - "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli" (fast+accurate)
+# - "facebook/bart-large-mnli" (English, not ideal for hi/ur)
+_MODEL_NAME = "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli"
 
 @lru_cache(maxsize=1)
-def _clf():
-    return _safe_pipeline()
+def _nli() -> pipeline:
+    """Zero-shot classifier (multilingual). Cached after first load."""
+    return pipeline("zero-shot-classification", model=_MODEL_NAME, device_map="auto")
 
-def _zero_shot(text: str) -> Dict[str, float]:
-    if not text or not text.strip():
-        return {}
-    clf = _clf()
-    if clf is None:
-        # Offline / no transformers: return empty scores so app falls back to rules
-        return {lab: 0.0 for lab in CANDIDATE_LABELS}
-    res = clf(text, candidate_labels=CANDIDATE_LABELS, multi_label=True)
-    scores = {lab: float(score) for lab, score in zip(res["labels"], res["scores"])}
-    return {lab: scores.get(lab, 0.0) for lab in CANDIDATE_LABELS}
+def _nli_pick(text: str, candidates: List[str], multi_label: bool = True) -> Dict[str, float]:
+    """
+    Run zero-shot classification and return {label: score} for all candidates.
+    """
+    if not text.strip():
+        return {c: 0.0 for c in candidates}
+    clf = _nli()
+    out = clf(text, candidate_labels=candidates, multi_label=multi_label)
+    # HF returns labels sorted by score — normalize to dict
+    return {lab.lower(): float(score) for lab, score in zip(out["labels"], out["scores"])}
 
-def _pick_specialty(scores: Dict[str, float], tau: float) -> Tuple[str | None, float]:
-    best_lab, best_p = None, 0.0
-    for s in SPECIALTIES:
-        p = scores.get(f"specialty={s}", 0.0)
-        if p > best_p:
-            best_lab, best_p = s, p
-    return (best_lab, best_p) if best_p >= tau else (None, best_p)
-
-def _pick_insurances(scores: Dict[str, float], tau: float) -> List[Tuple[str, float]]:
-    outs: List[Tuple[str, float]] = []
-    for ins in INSURANCES:
-        p = scores.get(f"insurance={ins}", 0.0)
-        if p >= tau:
-            outs.append((ins, p))
-    outs.sort(key=lambda x: x[1], reverse=True)
-    return outs
-
-def to_intent_fields(
+def _best_match(
     text: str,
-    tau_near: float = 0.60,
-    tau_spec: float = 0.65,
-    tau_ins: float = 0.70
-):
+    candidates: List[str],
+    min_score: float = 0.40,
+    fuzzy_floor: int = 85
+) -> Optional[str]:
     """
-    Returns:
-      near_me: bool
-      specialty: str | None
-      insurance_list: [str]
-      find_nearby: bool
-      ml_dbg: [(label, prob)]
-      ml_probs: {label: prob}
+    Pick best candidate by (1) NLI score then (2) fuzzy fallback.
+    Returns canonical candidate or None.
     """
-    scores = _zero_shot(text)
+    scores = _nli_pick(text, candidates, multi_label=False)
+    if scores:
+        lab = max(scores, key=scores.get)
+        if scores[lab] >= min_score:
+            return lab
+    # Fuzzy fallback helps when phrasing is very local/slang
+    match, score, _ = process.extractOne(text, candidates, scorer=fuzz.WRatio)
+    return match if score >= fuzzy_floor else None
 
-    p_near = scores.get("near_me", 0.0)
-    p_find = scores.get("find_nearby", 0.0)
-    if NEAR_ME_REGEX.search(text or ""):
-        p_near = max(p_near, 0.90)
+def _multi_select(
+    text: str,
+    candidates: List[str],
+    min_score: float = 0.45,
+    topk: int = 3,
+    fuzzy_floor: int = 87
+) -> List[str]:
+    """
+    Select multiple applicable candidates (e.g., multiple insurances).
+    Uses NLI multi_label + fuzzy backfill.
+    """
+    scores = _nli_pick(text, candidates, multi_label=True)
+    selected = [c for c, s in scores.items() if s >= min_score]
+    # Add fuzzy backfill if we got nothing
+    if not selected:
+        m, sc, _ = process.extractOne(text, candidates, scorer=fuzz.WRatio)
+        if sc >= fuzzy_floor:
+            selected = [m]
+    # Limit to top-k by NLI score if there are many
+    if selected and len(selected) > topk:
+        selected = sorted(selected, key=lambda c: scores.get(c, 0.0), reverse=True)[:topk]
+    return selected
 
-    near_me = p_near >= tau_near
-    find_nearby = p_find >= 0.50
+def _is_near_me(text: str) -> Tuple[bool, float]:
+    """
+    Decide 'near me' intent.
+    """
+    scores = _nli_pick(text, BASE_LABELS, multi_label=True)
+    score = max(scores.values()) if scores else 0.0
+    return (score >= 0.40, score)
 
-    spec, spec_p = _pick_specialty(scores, tau_spec)
-    ins_tuples = _pick_insurances(scores, tau_ins)
-    ins_list = [n for (n, _) in ins_tuples]
+def _find_type(text: str) -> Optional[str]:
+    """
+    Hospital vs doctor vs clinic vs emergency vs pharmacy.
+    """
+    return _best_match(text, FIND_TYPES, min_score=0.40, fuzzy_floor=85)
 
-    ml_dbg = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:10]
-    return near_me, spec, ins_list, find_nearby, ml_dbg, scores
+def _pick_specialty(text: str) -> Optional[str]:
+    return _best_match(text, SPECIALTIES, min_score=0.42, fuzzy_floor=86)
+
+def _pick_insurances(text: str) -> List[str]:
+    return _multi_select(text, INSURANCES, min_score=0.45, topk=3, fuzzy_floor=88)
+
+def _debug_scores(text: str) -> List[Tuple[str, Dict[str, float]]]:
+    """
+    Helpful for logging what the model 'thought'.
+    """
+    return [
+        ("near_me_scores", _nli_pick(text, BASE_LABELS, multi_label=True)),
+        ("specialty_scores", _nli_pick(text, SPECIALTIES, multi_label=True)),
+        ("insurance_scores", _nli_pick(text, INSURANCES, multi_label=True)),
+        ("find_type_scores", _nli_pick(text, FIND_TYPES, multi_label=True)),
+    ]
+
+def to_intent_fields(text: str) -> Dict:
+    """
+    Public API: returns a dict that your app already understands.
+
+    Returns
+    -------
+    {
+        "near_me": bool,
+        "specialty": Optional[str],
+        "insurances": List[str],
+        "find_type": Optional[str],
+        "debug": List[Tuple[str, Any]]
+    }
+    """
+    try:
+        near, near_score = _is_near_me(text)
+        spec = _pick_specialty(text)
+        ins = _pick_insurances(text)
+        ftype = _find_type(text)
+
+        dbg = _debug_scores(text)
+        dbg.append(("near_decision", {"near_me": near, "score": near_score}))
+        dbg.append(("chosen", {"specialty": spec, "insurances": ins, "find_type": ftype}))
+
+        return {
+            "near_me": near,
+            "specialty": spec,
+            "insurances": ins,
+            "find_type": ftype,
+            "debug": dbg
+        }
+    except Exception as e:
+        return {
+            "near_me": False,
+            "specialty": None,
+            "insurances": [],
+            "find_type": None,
+            "debug": [("ml_error", str(e))]
+        }

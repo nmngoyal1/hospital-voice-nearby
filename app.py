@@ -13,42 +13,38 @@ from intent_infer import to_intent_fields
 from logging_util import log_usage
 
 # --- ML result normalizer (handles tuple/list/dict and varying lengths)
+# app.py (only the intent import / usage part shown here)
+
+# === ML intent + logging (UPDATED) ===
+from intent_infer import to_intent_fields
+from logging_util import log_usage
+
 def _safe_to_intent_fields(text):
     """
-    Normalize intent_infer.to_intent_fields(text) to a 5-tuple:
+    Normalize to a 5-tuple:
     (near_me: bool, specialty: str|None, insurance_list: list[str], find_type: str|None, debug: list)
     """
     try:
-        ret = to_intent_fields(text)
+        ret = to_intent_fields(text)  # now always a dict from the transformer module
     except Exception as e:
         return False, None, [], None, [("ml_error", str(e))]
 
     if isinstance(ret, dict):
-        near = bool(ret.get("near_me") or ret.get("near") or ret.get("is_near_me"))
-        spec = ret.get("specialty") or ret.get("spec")
-        ins  = ret.get("insurances") or ret.get("insurance") or []
-        if isinstance(ins, str): ins = [ins]
-        find = ret.get("find_type") or ret.get("find")
-        dbg  = ret.get("debug") or ret.get("labels") or ret.get("raw") or []
-        return near, spec, ins, find, dbg
+        return (
+            bool(ret.get("near_me", False)),
+            ret.get("specialty"),
+            list(ret.get("insurances", [])),
+            ret.get("find_type"),
+            list(ret.get("debug", [])),
+        )
 
-    if isinstance(ret, (list, tuple)):
-        L = list(ret)
-        while len(L) < 5:
-            L.append([] if len(L) == 3 else None)  # pad to 5
-        if len(L) > 5:
-            base_dbg = L[4] if L[4] is not None else []
-            if not isinstance(base_dbg, list):
-                base_dbg = [base_dbg]
-            base_dbg.extend(L[5:])
-            L = L[:4] + [base_dbg]
-        near, spec, ins, find, dbg = L[:5]
-        if ins is None: ins = []
-        if isinstance(ins, str): ins = [ins]
-        if dbg is None: dbg = []
-        return bool(near), spec, ins, find, dbg
+    # Fallback if someone changes the intent_infer API later
+    try:
+        near, spec, ins, ftype, dbg = ret
+        return bool(near), spec, list(ins or []), ftype, list(dbg or [])
+    except Exception:
+        return False, None, [], None, [("ml_error", "unexpected intent format")]
 
-    return False, None, [], None, [("ml_unexpected_type", type(ret).__name__)]
 
 
 import pandas as pd
@@ -114,6 +110,7 @@ with st.sidebar:
 # ------- Globals -------
 _geolocator = Nominatim(user_agent="nearby_finder_multilingual")
 translator = Translator()
+
 
 # -------------------------
 # Helpers
